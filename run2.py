@@ -1,417 +1,516 @@
+"""Бот для юристов.
+
+Вход только по логину и паролю (LAWYER_LOGIN / LAWYER_PASSWORD в .env, по умолчанию lawyer / lawyer).
+Все действия — кнопками; команды (/takequestion, /aichats, ...) тоже работают.
+"""
 import asyncio
+import hmac
 import logging
+import os
+
 import aiosqlite
-import datetime
-#from config import TOKEN 
-from aiogram import Bot, Dispatcher, types, F
+from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters.command import Command
-from aiogram.enums.dice_emoji import DiceEmoji
-from aiogram.enums import ParseMode
-from aiogram.types import KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery # ReplyKeyboardMarkup 
-from aiogram.utils.keyboard import InlineKeyboardBuilder #ReplyKeyboardBuilder
+from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.fsm.context import FSMContext
-from aiogram.filters.state import StateFilter
-# from aiogram.types import ReplyKeyboardRemove
-from aiogram.types import BotCommandScopeChat
-
-import os
+from aiogram.types import (
+    BotCommandScopeChat,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 from dotenv import load_dotenv
+
+from ai_conversations import (
+    ensure_table as ensure_ai_conversations_table,
+    get_conversation,
+    list_conversations,
+    list_user_conversations,
+    save_correction,
+)
 
 load_dotenv()
 
-class UserRegistrationStates(StatesGroup):
-    first_name = State()
-    second_name = State()
-    patronymic = State()
-    phone = State()
-    email = State()
-    
-class LawyerRegistrationStates(StatesGroup):
-    first_name = State()
-    second_name = State()
-    patronymic = State()
-    specialization = State()
-    phone = State()
-    email = State()
+DB = "telegram_data_base.db"
+LAWYER_LOGIN = os.getenv("LAWYER_LOGIN", "lawyer")
+LAWYER_PASSWORD = os.getenv("LAWYER_PASSWORD", "lawyer")
 
-user_lawyer =  InlineKeyboardMarkup(
-    inline_keyboard=[
-        [InlineKeyboardButton(text='Юрист', callback_data='lawyer_register')]
-    ]
-)
+logging.basicConfig(level=logging.INFO)
+# httpx/aiohttp не должны писать URL с токеном бота
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
-class YourStates(StatesGroup):
-    waiting_for_question = State()
+bot = Bot(token=os.getenv("LAWYER_BOT_TOKEN"))
+dp = Dispatcher(storage=MemoryStorage())
 
-# Состояние для юриста, который отвечает на вопрос
+
+class LoginStates(StatesGroup):
+    login = State()
+    password = State()
+
+
 class AnsweringStates(StatesGroup):
     waiting_for_answer = State()
 
-# Включаем логирование, чтобы не пропустить важные сообщения
-logging.basicConfig(level=logging.INFO)
-# Объект бота
-bot = Bot(token= os.getenv('LAWYER_BOT_TOKEN'))
-# Диспетчер
-dp = Dispatcher(storage=MemoryStorage())
 
-# Команды
-async def set_personal_commands(bot: Bot, user_id: int):
-    async with aiosqlite.connect("telegram_data_base.db") as db:
-        user = await db.execute("SELECT id FROM users WHERE id = ?", (user_id,))
-        is_user = await user.fetchone()
-        lawyer = await db.execute("SELECT id FROM lawyers WHERE id = ?", (user_id,))
-        is_lawyer = await lawyer.fetchone()
-
-    if is_user:
-        commands = [
-            types.BotCommand(command="start", description="Запуск бота"),
-            types.BotCommand(command="ask", description="Задать вопрос"),
-            types.BotCommand(command="lawinfo", description="Права человека"),
-            types.BotCommand(command="help", description="Помощь по боту"),
-        ]
-    elif is_lawyer:
-        commands = [
-            types.BotCommand(command="start", description="Запуск бота"),
-            types.BotCommand(command="takequestion", description="Получить вопрос"),
-            types.BotCommand(command="lawinfo", description="Права человека"),
-            types.BotCommand(command="help", description="Помощь по боту"),
-        ]
-    else:
-        commands = [
-            types.BotCommand(command="start", description="Запуск бота"),
-            types.BotCommand(command="registr", description="Регистрация"),
-            types.BotCommand(command="lawinfo", description="Права человека"),
-            types.BotCommand(command="help", description="Помощь по боту"),
-            types.BotCommand(command="whyinfo", description="Зачем нужны данные")
-        ]
-
-    await bot.set_my_commands(commands, scope=BotCommandScopeChat(chat_id=user_id))
-    
-@dp.message(Command("start"))
-async def start(message: types.Message, bot: Bot):
-    await message.answer(
-        "👋 Здравствуйте!\n\n"
-        "Это бот юридической поддержки, предназначенный <b>только для юристов</b>.\n\n"
-        "Чтобы зарегистрироваться, введите команду /registr\n",
-        parse_mode=ParseMode.HTML
-    )
-    await set_personal_commands(bot, message.from_user.id)
-
-@dp.message(Command("help"))
-async def help_message(message: types.Message):
-    text = (
-        "📌 <b>Команды для юриста:</b>\n\n"
-        "/start — запуск бота\n"
-        "/takequestion — получить новый вопрос от пользователя\n"
-        "/lawinfo — статьи о правах человека\n"
-        "/help — показать это меню помощи\n\n"
-        "Если у вас возникли проблемы с использованием бота, просто напишите ваш вопрос — мы поможем!"
-    )
-    await message.answer(text, parse_mode=ParseMode.HTML)
+class CorrectionStates(StatesGroup):
+    waiting_for_text = State()
 
 
-# =========================  ПОЛЬЗОВАТЕЛЬ  =========================== #
-@dp.message(UserRegistrationStates.second_name)
-async def get_second_name(message: types.Message, state: FSMContext):
-    await state.update_data(second_name=message.text)
-    await message.answer("Введите ваше имя:")
-    await state.set_state(UserRegistrationStates.first_name)
+# ========================= КНОПКИ ========================= #
+BTN_LOGIN = "🔑 Войти"
+BTN_TAKE = "📥 Взять вопрос"
+BTN_AICHATS = "🤖 Разговоры с ИИ"
+BTN_HELP = "❓ Помощь"
+BTN_LOGOUT = "🚪 Выйти"
+BTN_CANCEL = "❌ Отмена"
+MENU_BUTTONS = {BTN_TAKE, BTN_AICHATS, BTN_HELP, BTN_LOGOUT}
 
-@dp.message(UserRegistrationStates.first_name)
-async def get_first_name(message: types.Message, state: FSMContext):
-    await state.update_data(first_name=message.text)
-    await message.answer("Введите ваше отчество:")
-    await state.set_state(UserRegistrationStates.patronymic)
+login_keyboard = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text=BTN_LOGIN)]],
+    resize_keyboard=True,
+)
+cancel_keyboard = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text=BTN_CANCEL)]],
+    resize_keyboard=True,
+)
+menu_keyboard = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text=BTN_TAKE), KeyboardButton(text=BTN_AICHATS)],
+        [KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_LOGOUT)],
+    ],
+    resize_keyboard=True,
+)
 
-@dp.message(UserRegistrationStates.patronymic)
-async def get_patronymic(message: types.Message, state: FSMContext):
-    await state.update_data(patronymic=message.text)
-    await message.answer("Введите номер телефона:")
-    await state.set_state(UserRegistrationStates.phone)
 
-@dp.message(UserRegistrationStates.phone)
-async def get_phone(message: types.Message, state: FSMContext):
-    await state.update_data(phone=message.text)
-    await message.answer("Введите email:")
-    await state.set_state(UserRegistrationStates.email)
+# ========================= СЕССИИ ========================= #
+async def is_lawyer(user_id: int) -> bool:
+    """Юрист вошёл по логину и паролю и не вышел."""
+    async with aiosqlite.connect(DB) as db:
+        cursor = await db.execute("SELECT 1 FROM lawyer_sessions WHERE telegram_id = ?", (user_id,))
+        return await cursor.fetchone() is not None
 
-@dp.message(UserRegistrationStates.email)
-async def get_email(message: types.Message, state: FSMContext):
-    await state.update_data(email=message.text)
-    data = await state.get_data()
 
-    telegram_id = message.from_user.id
-    date = datetime.date.today()
-
-    async with aiosqlite.connect("telegram_data_base.db") as db:
-        cursor = await db.execute("SELECT id FROM users WHERE id = ?", (telegram_id,))
-        if await cursor.fetchone() is None:
-          await db.execute("INSERT INTO users (id, username, question_ask, created_at) VALUES (?, ?, ?, ?)", 
-                     (telegram_id, message.from_user.username, False, date))
-          await db.execute("""
-            INSERT INTO user_profile (user_id, first_name, second_name, patronymic, phone, email)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            telegram_id,
-            data["first_name"],
-            data["second_name"],
-            data["patronymic"],
-            data["phone"],
-            data["email"]
-        ))
+async def log_in(user: types.User) -> None:
+    async with aiosqlite.connect(DB) as db:
+        # Запись в lawyers нужна для назначения вопросов (questions.assigned_lawyer_id)
+        await db.execute(
+            "INSERT OR IGNORE INTO lawyers (id, username, active, available_for_new_questions) "
+            "VALUES (?, ?, TRUE, TRUE)",
+            (user.id, user.username),
+        )
+        await db.execute("UPDATE lawyers SET active = TRUE, username = ? WHERE id = ?", (user.username, user.id))
+        await db.execute("INSERT OR REPLACE INTO lawyer_sessions (telegram_id) VALUES (?)", (user.id,))
         await db.commit()
 
-    await message.answer("Регистрация пользователя завершена успешно. Ваши данные будут защищены, не волнуйтесь!\n\nОтправьте команду \start и расширьте возможности!")
-    await message.answer("Введите ваш вопрос!")  
-    await state.set_state(YourStates.waiting_for_question)   
-             
-    await state.clear()
-      
-@dp.callback_query(F.data == 'user_register')
-async def question_callback(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    await callback.answer("Регистрация пользователя.")
-    await bot.send_message(chat_id=callback.message.chat.id, text="Введите вашу фамилию:")
-    await state.set_state(UserRegistrationStates.second_name)
 
-# =========================  ЮРИСТ  =========================== #
-@dp.message(LawyerRegistrationStates.second_name)
-async def lawyer_second_name(message: types.Message, state: FSMContext):
-    await state.update_data(second_name=message.text)
-    await message.answer("Введите ваше имя:")
-    await state.set_state(LawyerRegistrationStates.first_name)
+async def log_out(user_id: int) -> None:
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("DELETE FROM lawyer_sessions WHERE telegram_id = ?", (user_id,))
+        await db.execute("UPDATE lawyers SET active = FALSE WHERE id = ?", (user_id,))
+        await db.commit()
 
-@dp.message(LawyerRegistrationStates.first_name)
-async def lawyer_first_name(message: types.Message, state: FSMContext):
-    await state.update_data(first_name=message.text)
-    await message.answer("Введите ваше отчество:")
-    await state.set_state(LawyerRegistrationStates.patronymic)
 
-@dp.message(LawyerRegistrationStates.patronymic)
-async def lawyer_patronymic(message: types.Message, state: FSMContext):
-    await state.update_data(patronymic=message.text)
-    await message.answer("Укажите вашу специализацию:")
-    await state.set_state(LawyerRegistrationStates.specialization)
+async def set_personal_commands(user_id: int, logged_in: bool) -> None:
+    if logged_in:
+        commands = [
+            types.BotCommand(command="start", description="Главное меню"),
+            types.BotCommand(command="takequestion", description="Взять вопрос"),
+            types.BotCommand(command="aichats", description="Разговоры пользователей с ИИ"),
+            types.BotCommand(command="help", description="Помощь"),
+            types.BotCommand(command="logout", description="Выйти"),
+        ]
+    else:
+        commands = [
+            types.BotCommand(command="start", description="Запуск бота"),
+            types.BotCommand(command="login", description="Войти"),
+        ]
+    try:
+        await bot.set_my_commands(commands, scope=BotCommandScopeChat(chat_id=user_id))
+    except Exception as e:
+        logging.warning(f"Не удалось обновить меню команд для {user_id}: {e}")
 
-@dp.message(LawyerRegistrationStates.specialization)
-async def lawyer_specialization(message: types.Message, state: FSMContext):
-    await state.update_data(specialization=message.text)
-    await message.answer("Введите номер телефона:")
-    await state.set_state(LawyerRegistrationStates.phone)
 
-@dp.message(LawyerRegistrationStates.phone)
-async def lawyer_phone(message: types.Message, state: FSMContext):
-    await state.update_data(phone=message.text)
-    await message.answer("Введите email:")
-    await state.set_state(LawyerRegistrationStates.email)
+async def require_login(message: types.Message) -> bool:
+    if await is_lawyer(message.from_user.id):
+        return True
+    await message.answer("Сначала войдите в систему.", reply_markup=login_keyboard)
+    return False
 
-@dp.message(LawyerRegistrationStates.email)
-async def lawyer_email(message: types.Message, state: FSMContext):
-    await state.update_data(email=message.text)
+
+# ========================= ОТВЕТ НА ВОПРОС ========================= #
+# Стоит выше всех остальных обработчиков: пока юрист пишет ответ, кнопки меню не должны
+# сработать (иначе «Выйти» оставит вопрос «в работе» навсегда, а «Отмена» не вернёт его в очередь).
+@dp.message(AnsweringStates.waiting_for_answer, F.text.in_(MENU_BUTTONS))
+async def answer_interrupted(message: types.Message, state: FSMContext):
     data = await state.get_data()
-    lawyer_id = message.from_user.id
-    date = datetime.date.today()
-
-    async with aiosqlite.connect("telegram_data_base.db") as db:
-        cursor = await db.execute("SELECT id FROM lawyers WHERE id = ?", (lawyer_id,))
-        if await cursor.fetchone() is None:
-            await db.execute("""
-                INSERT INTO lawyers (id, username, active, available_for_new_questions, created_at)
-                VALUES (?, ?, ?, ?, ?)
-            """, (lawyer_id, message.from_user.username, True, True, date))
-
-            await db.execute("""
-                INSERT INTO lawyer_profile (lawyer_id, first_name, second_name, patronymic, specialization, phone, email)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (
-                lawyer_id,
-                data["first_name"],
-                data["second_name"],
-                data["patronymic"],
-                data["specialization"],
-                data["phone"],
-                data["email"]
-            ))
-            await db.commit()
-
-    await message.answer("Регистрация юриста завершена успешно. Чтобы узнать, как пользоваться ботом, введите команду /help.")
-    await state.clear()
-
-@dp.callback_query(F.data == 'lawyer_register')
-async def question_callback(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    await callback.answer("Регистрация юриста.")
-    await bot.send_message(chat_id=callback.message.chat.id, text="Введите вашу фамилию:")
-    await state.set_state(LawyerRegistrationStates.second_name)
-
-@dp.message(Command('registr'))
-async def ask_command(message: types.Message, state: FSMContext):
-    async with aiosqlite.connect('telegram_data_base.db') as db:
-        cursor = await db.execute('SELECT * FROM users WHERE id = ?', (message.from_user.id,))
-        result = await cursor.fetchone()
-
-        if result is None:
-            await message.answer("Так как вы еще не прошли регистрацию, сейчас самое время!\n", reply_markup=user_lawyer)
-    
-@dp.message(Command('whyinfo'))
-async def whyinfo_command(message: types.Message):
     await message.answer(
-        "Ваши данные нужны для:\n"
-        "• идентификации;\n"
-        "• правильного подбора юриста;\n"
-        "• персональной консультации.\n\n"
-        "Мы храним их безопасно и не передаём третьим лицам."
+        f"Сначала напишите ответ на вопрос #{data.get('question_id')} "
+        f"или нажмите «{BTN_CANCEL}», чтобы вернуть вопрос в очередь.",
+        reply_markup=cancel_keyboard,
     )
 
 
-@dp.message(Command('lawinfo'))
-async def lawinfo(message:types.Message):
-    await message.answer(text="Перейдя по следующей ссылке, вы получите полезные статьи о правах человека в обновлённой Конституции Республики Узбекистан:\n\n"
-             "🔗 https://gk-usbekistan.de/ru/2023/11/13/права-человека-в-обновленной-констит/")
-    
-@dp.message(Command('ask'))
-async def ask_command(message: types.Message, state: FSMContext):
-    telegram_id = message.from_user.id
-
-    async with aiosqlite.connect('telegram_data_base.db') as db:
-        cursor = await db.execute('SELECT id FROM users WHERE id = ?', (telegram_id,))
-        result = await cursor.fetchone()
-
-    if result:
-        await message.answer("Введите ваш юридический вопрос:")
-        await state.set_state(YourStates.waiting_for_question)
-    else:
-        await message.answer("Вы не зарегистрированы. Пожалуйста, сначала зарегистрируйтесь через /registr.")
-
-@dp.message(YourStates.waiting_for_question)
-async def process_question(message: types.Message, state: FSMContext):
-    user_id = message.from_user.id
-    question_text = message.text
-    
-    async with aiosqlite.connect("telegram_data_base.db") as db:
-        # Сохраняем вопрос в БД
+@dp.message(AnsweringStates.waiting_for_answer, F.text == BTN_CANCEL)
+async def answer_cancel(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    async with aiosqlite.connect(DB) as db:
         await db.execute(
-            "INSERT INTO questions (user_id, question_text, status) VALUES (?, ?, ?)",
-            (user_id, question_text, 'ожидает')
+            "UPDATE questions SET status = 'ожидает', assigned_lawyer_id = NULL WHERE id = ?",
+            (data.get("question_id"),),
+        )
+        await db.execute(
+            "UPDATE lawyers SET available_for_new_questions = TRUE WHERE id = ?", (message.from_user.id,)
         )
         await db.commit()
-        
-        # Ищем свободного юриста
-        cursor = await db.execute("""
-            SELECT id FROM lawyers 
-            WHERE available_for_new_questions = TRUE AND active = TRUE 
-            LIMIT 1
-        """)
-        lawyer = await cursor.fetchone()
-        
-        if lawyer:
-            lawyer_id = lawyer[0]
-            # Отправляем уведомление юристу
-            await bot.send_message(
-                lawyer_id,
-                "🔔 Появился новый юридический вопрос! \nИспользуйте команду /takequestion, чтобы взять его в работу."
-            )
-            await message.answer("Спасибо! Ваш вопрос принят и в ближайшее время будет передан свободному юристу.")
-        else:
-            await message.answer("Спасибо! Ваш вопрос принят и поставлен в очередь. Как только юрист освободится, он займется вашим вопросом.")
-            
     await state.clear()
+    await message.answer("Вопрос возвращён в очередь.", reply_markup=menu_keyboard)
 
-@dp.message(Command("takequestion"))
-async def take_question(message: types.Message, state: FSMContext): # Добавили state: FSMContext
-    lawyer_id = message.from_user.id
 
-    async with aiosqlite.connect("telegram_data_base.db") as db:
-        # Проверим, что юрист зарегистрирован
-        cursor = await db.execute("SELECT id FROM lawyers WHERE id = ?", (lawyer_id,))
-        if not await cursor.fetchone():
-            await message.answer("Вы не зарегистрированы как юрист.")
-            return
-
-        # Найдём первый ожидающий вопрос
-        cursor = await db.execute("""
-            SELECT id, user_id, question_text FROM questions 
-            WHERE status IN ('новый','ожидает') 
-            ORDER BY created_at 
-            LIMIT 1
-        """)
-        question = await cursor.fetchone()
-
-        if not question:
-            await message.answer("В данный момент нет вопросов в ожидании.")
-            return
-
-        question_id, user_id, question_text = question
-
-        # Назначим вопрос юристу и обновим его статус
-        await db.execute("""
-            UPDATE questions 
-            SET status = 'в работе', assigned_lawyer_id = ? 
-            WHERE id = ?
-        """, (lawyer_id, question_id))
-
-        # Пометим юриста как занятого
-        await db.execute("""
-            UPDATE lawyers 
-            SET available_for_new_questions = FALSE 
-            WHERE id = ?
-        """, (lawyer_id,))
-        await db.commit()
-
-        await message.answer(f"Вам назначен вопрос #{question_id} от пользователя.\n\n"
-                             f"❓ **Текст вопроса:**\n{question_text}\n\n"
-                             f"Пожалуйста, напишите ваш ответ следующим сообщением.", parse_mode=ParseMode.MARKDOWN)
-        await state.update_data(question_id=question_id, user_id=user_id)
-        await state.set_state(AnsweringStates.waiting_for_answer)
-
-@dp.message(AnsweringStates.waiting_for_answer)
+@dp.message(AnsweringStates.waiting_for_answer, F.text)
 async def process_answer(message: types.Message, state: FSMContext):
     lawyer_id = message.from_user.id
     answer_text = message.text
-    
+
     data = await state.get_data()
     question_id = data.get("question_id")
     user_id = data.get("user_id")
 
     if not all([question_id, user_id]):
-        await message.answer("Произошла ошибка. Не удалось определить, на какой вопрос вы отвечаете. Попробуйте снова.")
+        await message.answer("Произошла ошибка. Не удалось определить, на какой вопрос вы отвечаете. Попробуйте снова.",
+                             reply_markup=menu_keyboard)
         await state.clear()
         return
 
-    async with aiosqlite.connect("telegram_data_base.db") as db:
-        # Сохраняем ответ в БД
+    async with aiosqlite.connect(DB) as db:
+        # Ответ доставит пользователю основной бот (main.py, send_pending_answers)
         await db.execute(
-            """INSERT INTO answers (question_id, lawyer_id, user_id, question_text) 
-               VALUES (?, ?, ?, ?)""",
-            (question_id, lawyer_id, user_id, answer_text)
+            "INSERT INTO answers (question_id, lawyer_id, user_id, question_text) VALUES (?, ?, ?, ?)",
+            (question_id, lawyer_id, user_id, answer_text),
         )
-        
-        # Обновляем статус вопроса на "завершён"
         await db.execute("UPDATE questions SET status = 'завершён' WHERE id = ?", (question_id,))
-        
-        # Освобождаем юриста для новых вопросов
         await db.execute("UPDATE lawyers SET available_for_new_questions = TRUE WHERE id = ?", (lawyer_id,))
-        
         await db.commit()
 
-    # Отправляем ответ пользователю
-    try:
-        await bot.send_message(
-            user_id,
-            f"⚖️ **Получен ответ от юриста на ваш вопрос #{question_id}:**\n\n{answer_text}",
-            parse_mode=ParseMode.MARKDOWN
-        )
-        await message.answer("✅ Ваш ответ успешно отправлен пользователю!")
-    except Exception as e:
-        logging.error(f"Не удалось отправить ответ пользователю {user_id}: {e}")
-        await message.answer("❗️ Не удалось доставить ответ пользователю. Возможно, он заблокировал бота. Ваш ответ сохранен.")
-
     await state.clear()
+    await message.answer("✅ Ответ сохранён и будет отправлен пользователю.", reply_markup=menu_keyboard)
 
 
-# Запуск процесса поллинга новых апдейтов
+# ========================= ИСПРАВЛЕНИЕ ОТВЕТА ИИ ========================= #
+# Тоже выше кнопок меню: во время ввода исправления они не должны сработать.
+@dp.message(CorrectionStates.waiting_for_text, F.text.in_(MENU_BUTTONS))
+async def correction_interrupted(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    await message.answer(
+        f"Сначала напишите исправление к разговору #{data.get('conversation_id')} "
+        f"или нажмите «{BTN_CANCEL}».",
+        reply_markup=cancel_keyboard,
+    )
+
+
+@dp.message(CorrectionStates.waiting_for_text, F.text == BTN_CANCEL)
+async def correction_cancel(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Исправление отменено.", reply_markup=menu_keyboard)
+
+
+@dp.message(CorrectionStates.waiting_for_text, F.text)
+async def correction_save(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    conversation_id = data.get("conversation_id")
+    if not conversation_id or not await get_conversation(conversation_id):
+        await message.answer("Разговор не найден.", reply_markup=menu_keyboard)
+        return
+    # Доставит пользователю основной бот (main.py)
+    await save_correction(conversation_id, message.from_user.id, message.text.strip())
+    await message.answer(
+        f"✅ Исправление к разговору #{conversation_id} сохранено и будет отправлено пользователю.",
+        reply_markup=menu_keyboard,
+    )
+
+
+# ========================= СТАРТ И ВХОД ========================= #
+@dp.message(Command("start"))
+async def start(message: types.Message, state: FSMContext):
+    await state.clear()
+    logged_in = await is_lawyer(message.from_user.id)
+    await set_personal_commands(message.from_user.id, logged_in)
+    if logged_in:
+        await message.answer("👋 С возвращением! Выберите действие:", reply_markup=menu_keyboard)
+    else:
+        await message.answer(
+            "👋 Здравствуйте!\n\n"
+            "Это бот юридической поддержки, только для юристов.\n"
+            "Чтобы продолжить, войдите по логину и паролю.",
+            reply_markup=login_keyboard,
+        )
+
+
+@dp.message(Command("login"))
+@dp.message(F.text == BTN_LOGIN)
+async def login_start(message: types.Message, state: FSMContext):
+    if await is_lawyer(message.from_user.id):
+        await message.answer("Вы уже вошли.", reply_markup=menu_keyboard)
+        return
+    await state.set_state(LoginStates.login)
+    await message.answer("Введите логин:", reply_markup=cancel_keyboard)
+
+
+@dp.message(F.text == BTN_CANCEL)
+async def cancel(message: types.Message, state: FSMContext):
+    await state.clear()
+    logged_in = await is_lawyer(message.from_user.id)
+    await message.answer("Отменено.", reply_markup=menu_keyboard if logged_in else login_keyboard)
+
+
+@dp.message(LoginStates.login, F.text)
+async def login_get_login(message: types.Message, state: FSMContext):
+    await state.update_data(login=message.text.strip())
+    await state.set_state(LoginStates.password)
+    await message.answer("Введите пароль:", reply_markup=cancel_keyboard)
+
+
+@dp.message(LoginStates.password, F.text)
+async def login_get_password(message: types.Message, state: FSMContext):
+    password = message.text
+    # Не оставляем пароль в переписке
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    data = await state.get_data()
+    await state.clear()
+    login_ok = hmac.compare_digest(data.get("login", "").encode(), LAWYER_LOGIN.encode())
+    password_ok = hmac.compare_digest(password.encode(), LAWYER_PASSWORD.encode())
+    if not (login_ok and password_ok):
+        await message.answer("❌ Неверный логин или пароль.", reply_markup=login_keyboard)
+        return
+
+    await log_in(message.from_user)
+    await set_personal_commands(message.from_user.id, True)
+    await message.answer("✅ Вы вошли. Выберите действие:", reply_markup=menu_keyboard)
+
+
+@dp.message(Command("logout"))
+@dp.message(F.text == BTN_LOGOUT)
+async def logout(message: types.Message, state: FSMContext):
+    await state.clear()
+    await log_out(message.from_user.id)
+    await set_personal_commands(message.from_user.id, False)
+    await message.answer("Вы вышли из системы.", reply_markup=login_keyboard)
+
+
+# ========================= МЕНЮ ========================= #
+@dp.message(Command("help"))
+@dp.message(F.text == BTN_HELP)
+async def help_message(message: types.Message):
+    if not await require_login(message):
+        return
+    await message.answer(
+        "📌 Что умеет бот:\n\n"
+        f"{BTN_TAKE} — взять следующий вопрос пользователя и ответить на него\n"
+        f"{BTN_AICHATS} — посмотреть разговоры пользователей с ИИ\n"
+        f"{BTN_LOGOUT} — выйти из системы",
+        reply_markup=menu_keyboard,
+    )
+
+
+@dp.message(Command("takequestion"))
+@dp.message(F.text == BTN_TAKE)
+async def take_question(message: types.Message, state: FSMContext):
+    if not await require_login(message):
+        return
+    lawyer_id = message.from_user.id
+
+    async with aiosqlite.connect(DB) as db:
+        cursor = await db.execute("""
+            SELECT id, user_id, question_text FROM questions
+            WHERE status IN ('новый', 'ожидает')
+            ORDER BY created_at
+            LIMIT 1
+        """)
+        question = await cursor.fetchone()
+
+        if not question:
+            await message.answer("В данный момент нет вопросов в ожидании.", reply_markup=menu_keyboard)
+            return
+
+        question_id, user_id, question_text = question
+        await db.execute(
+            "UPDATE questions SET status = 'в работе', assigned_lawyer_id = ? WHERE id = ?",
+            (lawyer_id, question_id),
+        )
+        await db.execute("UPDATE lawyers SET available_for_new_questions = FALSE WHERE id = ?", (lawyer_id,))
+        await db.commit()
+
+    await state.update_data(question_id=question_id, user_id=user_id)
+    await state.set_state(AnsweringStates.waiting_for_answer)
+    await message.answer(
+        f"Вам назначен вопрос #{question_id}.\n\n"
+        f"❓ Текст вопроса:\n{question_text}\n\n"
+        f"Напишите ответ следующим сообщением или нажмите «{BTN_CANCEL}».",
+        reply_markup=cancel_keyboard,
+    )
+
+    # Что этот пользователь уже спрашивал у ИИ и что ИИ ответил
+    user_convs = await list_user_conversations(user_id, limit=AICHATS_PAGE_SIZE)
+    if user_convs:
+        await message.answer(
+            f"🤖 Этот пользователь задавал вопросы ИИ ({len(user_convs)}). "
+            "Нажмите, чтобы посмотреть вопрос и ответ ИИ:",
+            reply_markup=_conversations_keyboard(user_convs),
+        )
+    else:
+        await message.answer("🤖 Этот пользователь ещё не задавал вопросов ИИ.")
+
+
+# ========================= РАЗГОВОРЫ С ИИ ========================= #
+AICHATS_PAGE_SIZE = 10
+
+
+def _user_label(conv: dict) -> str:
+    if conv.get("telegram_username"):
+        return f"@{conv['telegram_username']}"
+    return conv.get("account_username") or "пользователь"
+
+
+def _conversations_builder(convs: list[dict]) -> InlineKeyboardBuilder:
+    builder = InlineKeyboardBuilder()
+    for conv in convs:
+        question = conv["question"].replace("\n", " ")
+        if len(question) > 35:
+            question = question[:35] + "…"
+        date = str(conv["created_at"])[:16]
+        checked = "✅ " if conv.get("lawyer_correction") else ""
+        builder.row(InlineKeyboardButton(
+            text=f"{checked}#{conv['id']} {date} {_user_label(conv)}: {question}",
+            callback_data=f"aichat:{conv['id']}",
+        ))
+    return builder
+
+
+def _conversations_keyboard(convs: list[dict]) -> InlineKeyboardMarkup:
+    return _conversations_builder(convs).as_markup()
+
+
+async def _aichats_page(offset: int) -> tuple[str, InlineKeyboardMarkup | None]:
+    convs, has_more = await list_conversations(AICHATS_PAGE_SIZE, offset)
+    if not convs:
+        return "Разговоров с ИИ пока нет.", None
+
+    builder = _conversations_builder(convs)
+    nav = []
+    if offset > 0:
+        nav.append(InlineKeyboardButton(
+            text="⬅️ Новее", callback_data=f"aichats:{max(offset - AICHATS_PAGE_SIZE, 0)}"))
+    if has_more:
+        nav.append(InlineKeyboardButton(
+            text="Старее ➡️", callback_data=f"aichats:{offset + AICHATS_PAGE_SIZE}"))
+    if nav:
+        builder.row(*nav)
+    return (
+        "🤖 Разговоры пользователей с ИИ (новые сверху).\n"
+        "✅ — ответ ИИ уже проверен юристом.\nНажмите, чтобы открыть:",
+        builder.as_markup(),
+    )
+
+
+@dp.message(Command("aichats"))
+@dp.message(F.text == BTN_AICHATS)
+async def aichats_command(message: types.Message):
+    if not await require_login(message):
+        return
+    text, markup = await _aichats_page(0)
+    await message.answer(text, reply_markup=markup)
+
+
+@dp.callback_query(F.data.startswith("aichats:"))
+async def aichats_page_callback(callback: CallbackQuery):
+    if not await is_lawyer(callback.from_user.id):
+        await callback.answer("Сначала войдите в систему", show_alert=True)
+        return
+    text, markup = await _aichats_page(int(callback.data.split(":", 1)[1]))
+    await callback.message.edit_text(text, reply_markup=markup)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("aichat:"))
+async def aichat_open_callback(callback: CallbackQuery):
+    if not await is_lawyer(callback.from_user.id):
+        await callback.answer("Сначала войдите в систему", show_alert=True)
+        return
+    conv = await get_conversation(int(callback.data.split(":", 1)[1]))
+    await callback.answer()
+    if not conv:
+        await callback.message.answer("Разговор не найден.")
+        return
+
+    text = (
+        f"🤖 Разговор #{conv['id']} от {str(conv['created_at'])[:16]}\n"
+        f"👤 Пользователь: {_user_label(conv)}"
+        + (f" (аккаунт: {conv['account_username']})" if conv.get("account_username") else "")
+        + f", Telegram ID {conv['user_telegram_id']}\n\n"
+        f"❓ Вопрос:\n{conv['question']}\n\n"
+        f"⚖️ Ответ ИИ — вердикт:\n{conv['verdict'] or '—'}\n\n"
+        f"⚠️ Оценка рисков:\n{conv['risks'] or '—'}"
+    )
+    if conv.get("sources"):
+        text += f"\n\n📚 Источники:\n{conv['sources']}"
+    if conv.get("lawyer_correction"):
+        text += (
+            f"\n\n✅ Исправление юриста ({str(conv['corrected_at'])[:16]}):\n{conv['lawyer_correction']}"
+        )
+
+    fix_button = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="✏️ Изменить исправление" if conv.get("lawyer_correction") else "✏️ Исправить ответ ИИ",
+        callback_data=f"aifix:{conv['id']}",
+    )]])
+    parts = [text[i:i + 4096] for i in range(0, len(text), 4096)]
+    for i, part in enumerate(parts):
+        await callback.message.answer(part, reply_markup=fix_button if i == len(parts) - 1 else None)
+
+
+@dp.callback_query(F.data.startswith("aifix:"))
+async def aichat_fix_callback(callback: CallbackQuery, state: FSMContext):
+    if not await is_lawyer(callback.from_user.id):
+        await callback.answer("Сначала войдите в систему", show_alert=True)
+        return
+    current = await state.get_state()
+    if current == AnsweringStates.waiting_for_answer.state:
+        # Иначе потеряется вопрос, на который юрист сейчас отвечает
+        await callback.answer("Сначала закончите ответ на вопрос или нажмите «Отмена».", show_alert=True)
+        return
+
+    conversation_id = int(callback.data.split(":", 1)[1])
+    await callback.answer()
+    await state.set_state(CorrectionStates.waiting_for_text)
+    await state.update_data(conversation_id=conversation_id)
+    await callback.message.answer(
+        f"✏️ Напишите исправление или уточнение к ответу ИИ (разговор #{conversation_id}).\n"
+        "Его получит пользователь от имени юриста.",
+        reply_markup=cancel_keyboard,
+    )
+
+
+# Любое другое сообщение — подсказка с кнопками
+@dp.message()
+async def fallback(message: types.Message):
+    logged_in = await is_lawyer(message.from_user.id)
+    await message.answer(
+        "Выберите действие кнопкой ниже." if logged_in else "Чтобы продолжить, войдите в систему.",
+        reply_markup=menu_keyboard if logged_in else login_keyboard,
+    )
+
+
+# ========================= ЗАПУСК ========================= #
 async def main():
-    async with aiosqlite.connect('telegram_data_base.db') as db:
+    await ensure_ai_conversations_table()
+    async with aiosqlite.connect(DB) as db:
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id BIGINT PRIMARY KEY,
@@ -432,7 +531,7 @@ async def main():
             )
         """)
         await db.execute("""
-           CREATE TABLE IF NOT EXISTS lawyers (
+            CREATE TABLE IF NOT EXISTS lawyers (
                 id BIGINT PRIMARY KEY,
                 username VARCHAR(100),
                 active BOOLEAN DEFAULT TRUE,
@@ -481,12 +580,17 @@ async def main():
                 FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
             )
         """)
-        
+        # Кто из юристов сейчас вошёл по логину и паролю
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS lawyer_sessions (
+                telegram_id BIGINT PRIMARY KEY,
+                logged_in_at TIMESTAMP DEFAULT (datetime('now', 'localtime'))
+            )
+        """)
         await db.commit()
 
-    # dp.message.register(process_question, StateFilter(YourStates.waiting_for_question))
     await dp.start_polling(bot)
-        
-    
+
+
 if __name__ == "__main__":
     asyncio.run(main())

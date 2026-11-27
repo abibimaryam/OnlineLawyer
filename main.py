@@ -5,6 +5,8 @@ import aiosqlite
 from telegram import Bot
 from telegram.error import BadRequest, Forbidden
 
+import ai_conversations
+
 
 import os
 from dotenv import load_dotenv
@@ -52,7 +54,33 @@ async def send_pending_answers():
         except Exception as e:
             print(f"[ОШИБКА] Не удалось проверить ответы: {e}")
 
+        try:
+            await send_pending_corrections(bot)
+        except Exception as e:
+            print(f"[ОШИБКА] Не удалось проверить исправления юристов: {e}")
+
         await asyncio.sleep(5)
+
+
+async def send_pending_corrections(bot: Bot):
+    """Исправления юристов к ответам ИИ (бот юристов, кнопка «Исправить ответ ИИ»)."""
+    for corr in await ai_conversations.list_pending_corrections():
+        question = corr["question"]
+        if len(question) > 100:
+            question = question[:100] + "…"
+        try:
+            await bot.send_message(
+                chat_id=corr["user_telegram_id"],
+                text=(
+                    f"⚖️ Юрист проверил ответ ИИ на ваш вопрос «{question}»:\n\n"
+                    f"{corr['lawyer_correction']}"
+                ),
+            )
+            await ai_conversations.mark_correction(corr["id"], ai_conversations.DELIVERED)
+            print(f"📨 Исправление к разговору #{corr['id']} отправлено пользователю {corr['user_telegram_id']}")
+        except (Forbidden, BadRequest) as e:
+            await ai_conversations.mark_correction(corr["id"], ai_conversations.UNDELIVERABLE)
+            print(f"[ОШИБКА] Исправление #{corr['id']} не доставлено: {e}. Больше не пытаемся.")
 
 async def main():
    

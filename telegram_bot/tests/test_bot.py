@@ -1,18 +1,24 @@
 import pytest
-from run2 import set_personal_commands
 from unittest.mock import AsyncMock, patch
 
+import run2
+
+
+def _commands(bot_mock) -> set[str]:
+    commands = bot_mock.set_my_commands.call_args.args[0]
+    return {c.command for c in commands}
+
+
 @pytest.mark.asyncio
-@patch("aiosqlite.connect")
-async def test_set_personal_commands_for_user(mock_connect):
-    user_id = 1111
-    mock_conn = AsyncMock()
-    mock_cursor = AsyncMock()
-    mock_cursor.fetchone.side_effect = [(1,), None]  # юзер есть, юрист — нет
-    mock_conn.execute.return_value = mock_cursor
-    mock_connect.return_value.__aenter__.return_value = mock_conn
+async def test_set_personal_commands_logged_out():
+    with patch.object(run2, "bot", AsyncMock()) as bot:
+        await run2.set_personal_commands(1111, logged_in=False)
+    assert _commands(bot) == {"start", "login"}
 
-    bot = AsyncMock()
-    await set_personal_commands(bot, user_id)
 
-    bot.set_my_commands.assert_called()
+@pytest.mark.asyncio
+async def test_set_personal_commands_logged_in():
+    with patch.object(run2, "bot", AsyncMock()) as bot:
+        await run2.set_personal_commands(1111, logged_in=True)
+    assert {"takequestion", "aichats", "logout"} <= _commands(bot)
+    assert "lawinfo" not in _commands(bot)

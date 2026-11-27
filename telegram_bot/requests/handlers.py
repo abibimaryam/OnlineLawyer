@@ -1,3 +1,4 @@
+import logging
 import sys
 from pathlib import Path
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -25,6 +26,9 @@ from agents import (
     DATA_DIR,
     LEGAL_DOCS,
 )
+from ai_conversations import save_conversation
+
+logger = logging.getLogger(__name__)
 
 
 WAITING_TEXT = 0
@@ -73,7 +77,8 @@ class RequestHandlers:
     ) -> None:
         # Обработка занимает минуты. Запускаем её фоновой задачей, иначе бот
         # не принимает никакие другие сообщения (апдейты обрабатываются по очереди).
-        context.application.create_task(self._process(update, text), update=update)
+        account = context.user_data.get("auth_user")  # кладёт @auth_required при /ask_AI
+        context.application.create_task(self._process(update, text, account), update=update)
 
     async def cancel(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -81,8 +86,11 @@ class RequestHandlers:
         await update.message.reply_text("Запрос отменён")
         return ConversationHandler.END
 
-    async def _process(self, update: Update, user_request_text: str) -> None:
-        processing_message = await update.message.reply_text("Обработка запроса...")
+    async def _process(self, update: Update, user_request_text: str, account=None) -> None:
+        processing_message = await update.message.reply_text(
+            "Обработка запроса...\n\n"
+            "ℹ️ Ваш вопрос и ответ ИИ могут просматривать юристы сервиса."
+        )
 
         try:
             conv = await conversation(user_request_text)
@@ -105,12 +113,29 @@ class RequestHandlers:
                 _, passed = await review_func(verdict, risks)
 
             # Выжимка — внутренний шаг для агентов, пользователю показываем только итог
+            verdict, risks = clean_text(verdict), clean_text(risks)
+            sources_text = format_sources(sources)
             response = (
-                f"⚖️ Юридический вердикт:\n{clean_text(verdict)}\n\n"
-                f"⚠️ Оценка рисков:\n{clean_text(risks)}"
+                f"⚖️ Юридический вердикт:\n{verdict}\n\n"
+                f"⚠️ Оценка рисков:\n{risks}"
             )
             if sources:
-                response += f"\n\n📚 Источники:\n{format_sources(sources)}"
+                response += f"\n\n📚 Источники:\n{sources_text}"
+
+            # Сохраняем разговор, чтобы юристы видели его в своём боте (/aichats).
+            # Ошибка записи не должна мешать пользователю получить ответ.
+            try:
+                await save_conversation(
+                    user_telegram_id=update.effective_user.id,
+                    telegram_username=update.effective_user.username,
+                    account_username=getattr(account, "username", None),
+                    question=user_request_text,
+                    verdict=verdict,
+                    risks=risks,
+                    sources=sources_text,
+                )
+            except Exception:
+                logger.exception("Не удалось сохранить разговор с ИИ")
 
             await processing_message.delete()
 
