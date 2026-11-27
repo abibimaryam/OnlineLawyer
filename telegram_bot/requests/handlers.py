@@ -1,13 +1,22 @@
 import sys
 from pathlib import Path
 from telegram import Update
-from telegram.ext import CommandHandler, ContextTypes
+from telegram.ext import (
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
 from telegram_bot.auth.decorators import auth_required
 
 project_root = Path(__file__).parent.parent.parent
 sys.path.append(str(project_root))
 
 from agents import conversation, analyze, pass_a_verdict, risk_estimate_and_forecast, review_func
+
+
+WAITING_TEXT = 0
 
 
 def split_message(text: str, max_length: int = 4096) -> list[str]:
@@ -18,15 +27,32 @@ class RequestHandlers:
     @auth_required
     async def request_command(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
-    ) -> None:
+    ) -> int:
         if not update.message:
-            return
+            return ConversationHandler.END
 
         if not context.args:
-            await update.message.reply_text("Пожалуйста, введите текст запроса: /ask_AI ваш_текст")
-            return
+            await update.message.reply_text(
+                "Опишите вашу ситуацию одним сообщением (или /cancel для отмены):"
+            )
+            return WAITING_TEXT
 
-        user_request_text = " ".join(context.args)
+        await self._process(update, " ".join(context.args))
+        return ConversationHandler.END
+
+    async def receive_text(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> int:
+        await self._process(update, update.message.text.strip())
+        return ConversationHandler.END
+
+    async def cancel(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> int:
+        await update.message.reply_text("Запрос отменён")
+        return ConversationHandler.END
+
+    async def _process(self, update: Update, user_request_text: str) -> None:
         processing_message = await update.message.reply_text("Обработка запроса...")
 
         try:
@@ -65,4 +91,15 @@ class RequestHandlers:
             raise
 
     def get_handlers(self) -> list:
-        return [CommandHandler("ask_AI", self.request_command)]
+        return [
+            ConversationHandler(
+                entry_points=[CommandHandler("ask_AI", self.request_command)],
+                states={
+                    WAITING_TEXT: [
+                        MessageHandler(filters.TEXT & ~filters.COMMAND, self.receive_text)
+                    ],
+                },
+                fallbacks=[CommandHandler("cancel", self.cancel)],
+                allow_reentry=True,
+            )
+        ]
