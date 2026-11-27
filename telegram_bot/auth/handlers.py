@@ -67,9 +67,11 @@ class AuthHandlers:
             await update.message.reply_text("Password too short (min 8 characters). Try again:")
             return PASSWORD_REG
 
-        validation_errors = await sync_to_async(validate_password)(password, None)
-        if validation_errors:
-            await update.message.reply_text(f"Password invalid: {validation_errors}\nTry again:")
+        try:
+            await sync_to_async(validate_password)(password, None)
+        except ValidationError as e:
+            errors = "\n".join(f"• {msg}" for msg in e.messages)
+            await update.message.reply_text(f"Password invalid:\n{errors}\nTry again:")
             return PASSWORD_REG
 
         user = await sync_to_async(self.service.User.objects.create_user)(
@@ -141,6 +143,7 @@ class AuthHandlers:
                     PASSWORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_password)],
                 },
                 fallbacks=[CommandHandler("cancel", self.cancel)],
+                allow_reentry=True,
             ),
             ConversationHandler(
                 entry_points=[CommandHandler("register", self.register)],
@@ -150,5 +153,6 @@ class AuthHandlers:
                     PASSWORD_REG: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_password_reg)],
                 },
                 fallbacks=[CommandHandler("cancel", self.cancel)],
+                allow_reentry=True,
             )
         ]

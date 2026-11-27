@@ -3,6 +3,7 @@ import sys
 import asyncio
 import aiosqlite
 from telegram import Bot
+from telegram.error import BadRequest, Forbidden
 
 
 import os
@@ -38,6 +39,14 @@ async def send_pending_answers():
                         )
                         await db.commit()
                         print(f"📨 Ответ #{answer_id} отправлен пользователю {user_id}")
+                    except (Forbidden, BadRequest) as e:
+                        # Пользователь не писал боту или заблокировал его — повтор не поможет.
+                        # Помечаем ответ как недоставляемый (2), чтобы не спамить каждые 5 секунд.
+                        await db.execute(
+                            "UPDATE answers SET valuation_service = 2 WHERE id = ?", (answer_id,)
+                        )
+                        await db.commit()
+                        print(f"[ОШИБКА] Ответ #{answer_id} не доставлен пользователю {user_id}: {e}. Больше не пытаемся.")
                     except Exception as e:
                         print(f"[ОШИБКА] Не удалось отправить сообщение пользователю {user_id}: {e}")
         except Exception as e:

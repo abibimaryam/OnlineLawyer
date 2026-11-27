@@ -2,7 +2,7 @@ import os
 import asyncio
 import logging
 from dotenv import load_dotenv
-from llama_index.llms.groq import Groq
+from llama_index.llms.google_genai import GoogleGenAI
 from llama_index.core.agent.workflow import AgentWorkflow
 from duckduckgo_search import DDGS
 from llama_index.core.workflow import Context
@@ -15,10 +15,10 @@ from llama_index.core import (
 )
 from llama_index.core.embeddings import resolve_embed_model
 from llama_index.core.tools import QueryEngineTool, ToolMetadata
-from llama_index.llms.ollama import Ollama
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.core import Settings
 from pathlib import Path
+from functools import lru_cache
 
 # Настройка логгирования
 logging.basicConfig(level=logging.INFO)
@@ -27,11 +27,15 @@ logger = logging.getLogger(__name__)
 # Загрузка .env
 load_dotenv()
 
-# Инициализация LLM с использованием Groq
-llm = Groq(
-    model="llama3-70b-8192",
-    api_key=os.getenv("GROQ_API_KEY"),
-)
+# Инициализация LLM с использованием Gemini API.
+# Создаётся лениво при первом обращении: конструктор GoogleGenAI делает запрос к API,
+# поэтому импорт модуля (бот, тесты) не должен требовать сети и валидного ключа.
+@lru_cache(maxsize=1)
+def get_llm() -> GoogleGenAI:
+    return GoogleGenAI(
+        model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        api_key=os.getenv("GEMINI_API_KEY"),
+    )
 
 # Поисковый инструмент
 def search_tool(query: str) -> str:
@@ -40,16 +44,17 @@ def search_tool(query: str) -> str:
     return "\n".join(results)
 
 # Агент-интервьюер
-interviewer = AgentWorkflow.from_tools_or_functions(
-    tools_or_functions=[search_tool],
-    llm=llm,
-    system_prompt=(
-        "Ты — профессиональный юрист. Твоя задача — оказывать первичную юридическую консультацию пользователю, "
-        "задавая уточняющие вопросы, чтобы понять суть ситуации. Общайся кратко, по существу, без эмоций. "
-        "Если нужны сведения, которых нет, используй поисковик. Не давай медицинских или психологических советов."
-    ),
-)
-ctx = Context(interviewer)
+def create_interviewer():
+    interviewer = AgentWorkflow.from_tools_or_functions(
+        tools_or_functions=[search_tool],
+        llm=get_llm(),
+        system_prompt=(
+            "Ты — профессиональный юрист. Твоя задача — оказывать первичную юридическую консультацию пользователю, "
+            "задавая уточняющие вопросы, чтобы понять суть ситуации. Общайся кратко, по существу, без эмоций. "
+            "Если нужны сведения, которых нет, используй поисковик. Не давай медицинских или психологических советов."
+        ),
+    )
+    return interviewer, Context(interviewer)
 
 # Инициализация или загрузка векторной базы
 def init_query_engine():
@@ -76,7 +81,7 @@ def init_query_engine():
         ).load_data()
         vector_index = VectorStoreIndex.from_documents(documents, embed_model=Settings.embed_model)
         vector_index.storage_context.persist(persist_dir=persist_dir)
-    return vector_index.as_query_engine(llm=llm)
+    return vector_index.as_query_engine(llm=get_llm())
 
 # === НОВАЯ ФУНКЦИЯ: conversation() для Telegram ===
 async def conversation(user_input: str):
@@ -93,7 +98,7 @@ async def conversation(user_input: str):
 async def analyze(conv):
     analyzer = AgentWorkflow.from_tools_or_functions(
         tools_or_functions=[search_tool],
-        llm=llm,
+        llm=get_llm(),
         system_prompt=(
             "Ты — умный помощник, который анализирует историю переписки пользователя с ИИ. "
             "На основе диалога ты должен сделать краткую выжимку основных тем, вопросов и выводов. "
@@ -119,7 +124,7 @@ async def pass_a_verdict(summarize_conv):
     )
     query_engine_agent = AgentWorkflow.from_tools_or_functions(
         tools_or_functions=[query_engine_tool, search_tool],
-        llm=llm,
+        llm=get_llm(),
         system_prompt=(
             "Ты — юридический ИИ-агент. У тебя есть доступ к базе правовых документов (Конституция, кодексы и т.д.) "
             "Республики Узбекистан. Используй эти документы, чтобы выносить юридически обоснованный вердикт по входящему вопросу. "
@@ -138,7 +143,7 @@ async def pass_a_verdict(summarize_conv):
 async def risk_estimate_and_forecast(summarize_conv, verdict):
     estimater = AgentWorkflow.from_tools_or_functions(
         tools_or_functions=[search_tool],
-        llm=llm,
+        llm=get_llm(),
         system_prompt=(
             "Ты — юридический аналитик, специализирующийся на оценке правовых и репутационных рисков. "
             "На основе краткой выжимки диалога и юридического вердикта ты должен:\n"
@@ -166,7 +171,7 @@ async def risk_estimate_and_forecast(summarize_conv, verdict):
 async def review_func(verdict, risks):
     reviewer = AgentWorkflow.from_tools_or_functions(
         tools_or_functions=[search_tool],
-        llm=llm,
+        llm=get_llm(),
         system_prompt=(
             "Ты — юридический рецензент. Проверь корректность юридического вердикта и оценки рисков.\n"
             "- Убедись, что вердикт содержит юридически обоснованные выводы и при необходимости ссылается на нормы законодательства Узбекистана.\n"

@@ -1,9 +1,16 @@
 import pytest
 import asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import agents
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture(autouse=True)
+def mock_llm():
+    # Не обращаемся к Gemini API в тестах
+    with patch('agents.get_llm', return_value=MagicMock()) as m:
+        yield m
 
 @patch('agents.AgentWorkflow')
 async def test_analyze(mock_agent_workflow):
