@@ -16,6 +16,8 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
+# httpx пишет каждый запрос с полным URL, а в URL Telegram API лежит токен бота
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def setup_django():
